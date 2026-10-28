@@ -459,17 +459,8 @@ export async function shortenUrl(env, longUrl) {
 }
 
 export async function isVerifiedLast6Hours(env, userId) {
-  if (await hasActiveSub(env, userId)) return true;
-  const r = await env.DB.prepare("SELECT value FROM settings WHERE key = ?").bind(`vpass_${userId}`).first();
-  if (r && Number(r.value) > Date.now()) {
-    const passEnabled = (await getSetting(env, "vpass_enabled")) !== "0";
-    if (passEnabled) return true;
-    // Even if 6-hour pass is disabled globally, allow a 15-minute grace window
-    // so user can complete ForceSub checks or batch downloads without re-verifying
-    const remainingMs = Number(r.value) - Date.now();
-    if (remainingMs > (6 * 3600 - 900) * 1000) return true;
-  }
-  return false;
+  // Only active Premium subscribers skip verification; 1 post = 1 verification for everyone else
+  return await hasActiveSub(env, userId);
 }
 
 export async function sendVerifyLink(env, chatId, userId, targetId, displayTitle) {
@@ -479,7 +470,6 @@ export async function sendVerifyLink(env, chatId, userId, targetId, displayTitle
     .bind(token, String(userId), targetId, Date.now()).run();
 
   const tutorialUrl = await getSetting(env, "tutorial_url");
-  const vpassOn = (await getSetting(env, "vpass_enabled")) !== "0";
   const username = await getBotUsername(env);
 
   const keyboard = [];
@@ -492,16 +482,12 @@ export async function sendVerifyLink(env, chatId, userId, targetId, displayTitle
 
   if (tutorialUrl) keyboard.push([{ text: "🎬 How to Verify (Tutorial Video)", url: tutorialUrl }]);
 
-  const modeNote = vpassOn
-    ? "⏱️ <b>1 Verification unlocks ALL movies & series for 6 Hours!</b>"
-    : "🔓 <b>Complete 1 quick verification to unlock this file!</b>";
-
   await tg(env, "sendMessage", {
     chat_id: chatId,
     text:
       `🔐 <b>Verification Required</b>\n\n` +
       `🎬 <b>${esc(displayTitle || "Media File")}</b>\n\n` +
-      `${modeNote}\n` +
+      `🔓 <b>Complete 1 quick verification to unlock this file!</b>\n` +
       `1️⃣ Tap <b>Click Here to Verify</b> below.\n` +
       `2️⃣ Complete the shortlink step — it will automatically bring you back here and deliver your file!`,
     parse_mode: "HTML",
@@ -665,8 +651,6 @@ export async function sendBatchMenuToUser(env, chatId, batch, page = 0, editMsgI
 }
 
 export async function deliverFile(env, chatId, userId, row, justVerified = false) {
-  if (justVerified) await setSetting(env, `vpass_${userId}`, String(Date.now() + 6 * 3600 * 1000));
-
   if (!justVerified && (await shortlinkReady(env)) && !(await isVerifiedLast6Hours(env, userId))) {
     await sendVerifyLink(env, chatId, userId, row.id, row.title);
     return;
@@ -693,8 +677,6 @@ export async function deliverFile(env, chatId, userId, row, justVerified = false
 }
 
 export async function deliverBatch(env, chatId, userId, batch, justVerified = false) {
-  if (justVerified) await setSetting(env, `vpass_${userId}`, String(Date.now() + 6 * 3600 * 1000));
-
   if (!justVerified && (await shortlinkReady(env)) && !(await isVerifiedLast6Hours(env, userId))) {
     await sendVerifyLink(env, chatId, userId, -batch.batch_id, `${batch.title} (${batch.quality})`);
     return;
