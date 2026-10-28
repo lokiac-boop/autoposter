@@ -44,18 +44,12 @@ async function handleMessage(msg, env) {
   }
 
   if (text.startsWith("/start")) {
-    // Matches both /start v_token and /start vtoken (Fixes Bug #4)
+    // 1. Returning from legacy in-bot token verification (if ever triggered)
     const tok = text.match(/^\/start v_?([A-Za-z0-9]+)/);
     if (tok) {
       const t = await env.DB.prepare("SELECT file_row_id, user_id, created FROM tokens WHERE token = ?").bind(tok[1]).first();
       const fresh = t && Date.now() - t.created < 60 * 60 * 1000;
       if (!t || String(t.user_id) !== userId || !fresh) {
-        // If user already has an active 6-hour pass granted within the last 120 seconds,
-        // this is a duplicate /start request from double-tapping or concurrent redemption.
-        const activePass = await env.DB.prepare("SELECT value FROM settings WHERE key = ?").bind(`vpass_${userId}`).first();
-        if (activePass && Number(activePass.value) > Date.now() + (6 * 3600 - 120) * 1000) {
-          return;
-        }
         await tg(env, "sendMessage", { chat_id: chatId, text: "⚠️ This verification link is invalid or has expired. Please tap the button on the channel post again." });
         return;
       }
@@ -67,35 +61,43 @@ async function handleMessage(msg, env) {
       if (!used.meta.changes) return;
       await env.DB.prepare("INSERT INTO verifications (user_id, file_row_id, day) VALUES (?, ?, ?)").bind(userId, Math.abs(t.file_row_id), dayString(0)).run();
 
-      const justVerified = true;
-      // Immediately write 6-hour pass (vpass_${userId}) so user is never prompted again
-      await setSetting(env, `vpass_${userId}`, String(Date.now() + 6 * 3600 * 1000));
-
       if (t.file_row_id < 0) {
         const batch = await getBatchRow(env, -t.file_row_id);
         if (!batch) await tg(env, "sendMessage", { chat_id: chatId, text: "Sorry, that season batch is no longer available." });
-        else await deliverBatch(env, chatId, msg.from.id, batch, justVerified);
+        else await deliverBatch(env, chatId, msg.from.id, batch, true);
       } else {
         const row = await getFileRow(env, t.file_row_id);
         if (!row) await tg(env, "sendMessage", { chat_id: chatId, text: "Sorry, that file is no longer available." });
-        else await deliverFile(env, chatId, msg.from.id, row, justVerified);
+        else await deliverFile(env, chatId, msg.from.id, row, true);
       }
       return;
     }
 
+    // 2. Returning from Channel Post LinkMorph Button (Batch) -> 1 Post = 1 Verification (No 2nd verify in bot!)
     const bMatch = text.match(/^\/start b(\d+)/);
     if (bMatch) {
-      const batch = await getBatchRow(env, Number(bMatch[1]));
-      if (!batch) await tg(env, "sendMessage", { chat_id: chatId, text: "Sorry, that season batch is no longer available." });
-      else await deliverBatch(env, chatId, msg.from.id, batch, false);
+      const batchId = Number(bMatch[1]);
+      const batch = await getBatchRow(env, batchId);
+      if (!batch) {
+        await tg(env, "sendMessage", { chat_id: chatId, text: "Sorry, that season batch is no longer available." });
+      } else {
+        await env.DB.prepare("INSERT INTO verifications (user_id, file_row_id, day) VALUES (?, ?, ?)").bind(userId, batchId, dayString(0)).run();
+        await deliverBatch(env, chatId, msg.from.id, batch, true);
+      }
       return;
     }
 
+    // 3. Returning from Channel Post LinkMorph Button (Single File) -> 1 Post = 1 Verification (No 2nd verify in bot!)
     const match = text.match(/^\/start f(\d+)/);
     if (match) {
-      const row = await getFileRow(env, Number(match[1]));
-      if (!row) await tg(env, "sendMessage", { chat_id: chatId, text: "Sorry, that file is no longer available." });
-      else await deliverFile(env, chatId, msg.from.id, row, false);
+      const fileId = Number(match[1]);
+      const row = await getFileRow(env, fileId);
+      if (!row) {
+        await tg(env, "sendMessage", { chat_id: chatId, text: "Sorry, that file is no longer available." });
+      } else {
+        await env.DB.prepare("INSERT INTO verifications (user_id, file_row_id, day) VALUES (?, ?, ?)").bind(userId, fileId, dayString(0)).run();
+        await deliverFile(env, chatId, msg.from.id, row, true);
+      }
       return;
     }
 
@@ -163,7 +165,7 @@ async function handleMessage(msg, env) {
     return;
   }
 
-    if (text.startsWith("/digest")) {
+  if (text.startsWith("/digest")) {
     await clearState(env, userId);
     const res = await sendDailyDigest(env, { tg, getChannels, getSetting, setSetting, makeDeepLink });
     await tg(env, "sendMessage", {
@@ -172,7 +174,6 @@ async function handleMessage(msg, env) {
     });
     return;
   }
-
 
   if (text.startsWith("/stats")) {
     await clearState(env, userId);
@@ -261,13 +262,8 @@ async function handleButton(query, env) {
       await tg(env, "answerCallbackQuery", { callback_query_id: query.id, text: "File no longer available.", show_alert: true });
       return;
     }
-    if (action === "bep") {
-      await tg(env, "answerCallbackQuery", { callback_query_id: query.id, text: "Sending file..." });
-      await sendFileToUser(env, chatId, row, false);
-    } else {
-      await tg(env, "answerCallbackQuery", { callback_query_id: query.id });
-      await deliverFile(env, chatId, query.from.id, row, false);
-    }
+    await tg(env, "answerCallbackQuery", { callback_query_id: query.id, text: "Sending file..." });
+    await sendFileToUser(env, chatId, row, false);
     return;
   }
 
@@ -282,11 +278,6 @@ async function handleButton(query, env) {
     const batch = await getBatchRow(env, Number(parts[1]));
     if (!batch) {
       await tg(env, "answerCallbackQuery", { callback_query_id: query.id, text: "Batch no longer available.", show_alert: true });
-      return;
-    }
-    if (action === "getall") {
-      await tg(env, "answerCallbackQuery", { callback_query_id: query.id });
-      await deliverBatch(env, chatId, query.from.id, batch, false);
       return;
     }
     let items = [];
@@ -347,13 +338,13 @@ async function handleButton(query, env) {
     await tg(env, "answerCallbackQuery", { callback_query_id: query.id });
     await tg(env, "deleteMessage", { chat_id: chatId, message_id: messageId });
 
-    const isVerified = await isVerifiedLast6Hours(env, query.from.id);
+    // User already came through the channel shortlink before hitting ForceSub, so pass true!
     if (action === "chkb") {
       const batch = await getBatchRow(env, Number(parts[1]));
-      if (batch) await deliverBatch(env, chatId, query.from.id, batch, isVerified);
+      if (batch) await deliverBatch(env, chatId, query.from.id, batch, true);
     } else {
       const row = await getFileRow(env, Number(parts[1]));
-      if (row) await deliverFile(env, chatId, query.from.id, row, isVerified);
+      if (row) await deliverFile(env, chatId, query.from.id, row, true);
     }
     return;
   }
