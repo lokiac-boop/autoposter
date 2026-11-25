@@ -1,5 +1,5 @@
-// digest.js - Daily 7:00 PM IST Upload Digest for ForceSub Channels
-import { ensureExtraTables } from "./core.js";
+// src/digest.js - Daily 7:00 PM IST Upload Digest for ForceSub Channels
+import { ensureExtraTables, shortenUrl } from "./core.js";
 import { resolveTargetChannels } from "./testmode.js";
 
 const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -14,7 +14,7 @@ function sortQualities(a, b) {
 export async function sendDailyDigest(env, { tg, getChannels, getSetting, setSetting, makeDeepLink }) {
   await ensureExtraTables(env);
 
-  // 1. Get ForceSub channels, respecting Test Mode if /test on is active!
+  // 1. Get ForceSub channels, respecting Test Mode if /test on is active
   const rawChannels = await getChannels(env, "forcesub");
   const { isTestMode, targets: targetChannels } = await resolveTargetChannels(env, rawChannels, getSetting);
 
@@ -35,11 +35,11 @@ export async function sendDailyDigest(env, { tg, getChannels, getSetting, setSet
     return { ok: false, reason: "Could not fetch bot username from Telegram." };
   }
 
-  // 3. Get Movie & Series batches from last 24h (If Live, exclude test_ uploads; if Test Mode, allow all)
+  // 3. Get Movie & Series batches from last 24h (capped at 25 to stay safely under Cloudflare's 50-subrequest limit)
   const since = Date.now() - 24 * 60 * 60 * 1000;
   const sql = isTestMode
-    ? "SELECT batch_id, group_key, title, items_json, updated FROM batches WHERE updated >= ? ORDER BY updated DESC LIMIT 30"
-    : "SELECT batch_id, group_key, title, items_json, updated FROM batches WHERE updated >= ? AND group_key NOT LIKE 'test_%' ORDER BY updated DESC LIMIT 30";
+    ? "SELECT batch_id, group_key, title, items_json, updated FROM batches WHERE updated >= ? ORDER BY updated DESC LIMIT 25"
+    : "SELECT batch_id, group_key, title, items_json, updated FROM batches WHERE updated >= ? AND group_key NOT LIKE 'test_%' ORDER BY updated DESC LIMIT 25";
 
   const rows = await env.DB.prepare(sql).bind(since).all();
   const batches = rows.results || [];
@@ -54,11 +54,11 @@ export async function sendDailyDigest(env, { tg, getChannels, getSetting, setSet
 
   const lines = [
     `📅 <b>Today's Uploads (${esc(dateLabel)})</b>${isTestMode ? " 🧪 <i>[TEST MODE]</i>" : ""}`,
-    `<i>Tap any blue button below a title to get the file directly in bot PM:</i>`,
+    `<i>Tap any blue button below a title to get the file:</i>`,
     "",
   ];
 
-  // 5. Build each Movie/Series entry with Qualities + Audio Languages + Quote Pill Link
+  // 5. Build each Movie/Series entry with LinkMorph shortened URLs (and safe 'db' fallback)
   let count = 0;
   for (const b of batches) {
     count++;
@@ -83,9 +83,16 @@ export async function sendDailyDigest(env, { tg, getChannels, getSetting, setSet
     const qualTag = quals.length ? ` (${quals.join(" | ")})` : "";
     const langLine = langs.length ? `\n🔊 <i>${esc(langs.join(" + "))}</i>` : "";
 
-    const botUrl = makeDeepLink
+    // Shorten the verified link with LinkMorph; if shortening fails, fall back to 'db' (forces in-bot verification)
+    const targetUrl = makeDeepLink
       ? await makeDeepLink(env, `b${b.batch_id}`)
       : `https://t.me/${username}?start=b${b.batch_id}`;
+    const fallbackUrl = makeDeepLink
+      ? await makeDeepLink(env, `db${b.batch_id}`)
+      : `https://t.me/${username}?start=db${b.batch_id}`;
+
+    const shortUrl = await shortenUrl(env, targetUrl);
+    const botUrl = shortUrl || fallbackUrl;
 
     const btnLabel = isSeries && items.length > 1
       ? `📥 All ${items.length} Episodes ↗`
@@ -133,7 +140,6 @@ export async function sendDailyDigest(env, { tg, getChannels, getSetting, setSet
 }
 
 export async function checkAndRunScheduledDigest(env, helpers) {
-  // Don't auto-fire the 7:00 PM scheduled digest while Test Mode is ON
   if ((await helpers.getSetting(env, "test_mode")) === "1") return;
 
   const istDate = new Date(Date.now() + 330 * 60000);
