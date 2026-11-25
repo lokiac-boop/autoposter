@@ -73,6 +73,15 @@ async function handleMessage(msg, env) {
       return;
     }
 
+       // Fallback for unshortened Digest links -> forces in-bot verification
+    const dbMatch = text.match(/^\/start db(\d+)/);
+    if (dbMatch) {
+      const batch = await getBatchRow(env, Number(dbMatch[1]));
+      if (!batch) await tg(env, "sendMessage", { chat_id: chatId, text: "Sorry, that season batch is no longer available." });
+      else await deliverBatch(env, chatId, msg.from.id, batch, false);
+      return;
+    }
+    
     // 2. Returning from Channel Post LinkMorph Button (Batch) -> 1 Post = 1 Verification (No 2nd verify in bot!)
     const bMatch = text.match(/^\/start b(\d+)/);
     if (bMatch) {
