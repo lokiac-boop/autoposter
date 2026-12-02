@@ -1,14 +1,15 @@
 import { sendDailyDigest } from "./digest.js";
 import { handleTestCommand } from "./testmode.js";
 import {
-  tg, esc, safeEqual, ROLES, PLANS, MIN_VERIFY_SECONDS, setAppOrigin,
+  tg, esc, safeEqual, ROLES, PLANS, MIN_VERIFY_SECONDS, APP_ORIGIN, setAppOrigin,
   getSetting, setSetting, getChannels, addChannel, removeChannel,
   setState, getState, clearState, getFileRow, getBatchRow, getBotUsername,
   makeDeepLink, isRateLimited, recordUser, activateSubscription, fmtDate,
   dayString, sendFileToUser, sendBatchMenuToUser, deliverFile, deliverBatch,
-  getMissingChannels, starsEnabled, formatDelay, shortenUrl, isVerifiedLast6Hours
+  getMissingChannels, starsEnabled, formatDelay, shortenUrlDetailed,
+  isValidShortlinkDomain, normalizeShortlinkKey
 } from "./core.js";
-export { shortenUrl } from "./core.js";
+export { shortenUrl, shortenUrlDetailed } from "./core.js";
 import { handleChannelPost } from "./media.js";
 import {
   MAIN_MENU, showMainMenu, showRoleMenu, showCoverMenu, showDeleteMenu,
@@ -50,6 +51,13 @@ async function handleMessage(msg, env) {
       const t = await env.DB.prepare("SELECT file_row_id, user_id, created FROM tokens WHERE token = ?").bind(tok[1]).first();
       const fresh = t && Date.now() - t.created < 60 * 60 * 1000;
       if (!t || String(t.user_id) !== userId || !fresh) {
+        const lastVerified = await getSetting(env, `vlast_${userId}`);
+        if (lastVerified) {
+          try {
+            const v = JSON.parse(lastVerified);
+            if (v && v.tok === tok[1] && Date.now() - Number(v.at) < 120 * 1000) return;
+          } catch (_) {}
+        }
         await tg(env, "sendMessage", { chat_id: chatId, text: "⚠️ This verification link is invalid or has expired. Please tap the button on the channel post again." });
         return;
       }
@@ -60,6 +68,7 @@ async function handleMessage(msg, env) {
       const used = await env.DB.prepare("DELETE FROM tokens WHERE token = ?").bind(tok[1]).run();
       if (!used.meta.changes) return;
       await env.DB.prepare("INSERT INTO verifications (user_id, file_row_id, day) VALUES (?, ?, ?)").bind(userId, Math.abs(t.file_row_id), dayString(0)).run();
+      await setSetting(env, `vlast_${userId}`, JSON.stringify({ tok: tok[1], at: Date.now() }));
 
       if (t.file_row_id < 0) {
         const batch = await getBatchRow(env, -t.file_row_id);
@@ -401,8 +410,9 @@ async function handleButton(query, env) {
     return;
   }
   if (action === "rm" && ROLES[parts[1]]) {
-    const page = Number.isInteger(Number(parts[2])) ? Number(parts[2]) : 0;
-    const targetChatId = Number.isInteger(Number(parts[2])) ? parts.slice(3).join(":") : parts.slice(2).join(":");
+    const hasPage = parts.length >= 4 && /^\d+$/.test(parts[2]);
+    const page = hasPage ? Number(parts[2]) : 0;
+    const targetChatId = hasPage ? parts.slice(3).join(":") : parts.slice(2).join(":");
     await removeChannel(env, parts[1], targetChatId);
     await showRoleMenu(env, chatId, messageId, parts[1], page);
     return;
@@ -575,7 +585,11 @@ async function handleButton(query, env) {
       await setState(env, userId, `set:${fieldMap[sub]}`);
       await tg(env, "editMessageText", {
         chat_id: chatId, message_id: messageId,
-        text: sub === "domain" ? "🌐 Send shortlink domain:" : sub === "key" ? "🔑 Send shortlink API key:" : "🎬 Send tutorial link:",
+        text: sub === "domain"
+          ? "🌐 Send shortlink domain (e.g. <code>linkmorph.in</code> or <code>shortxlinks.in</code>):"
+          : sub === "key"
+            ? "🔑 Send shortlink API key:"
+            : "🎬 Send tutorial link:",
         parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "✖️ Cancel", callback_data: "sl:menu" }]] },
       });
       return;
@@ -588,9 +602,25 @@ async function handleButton(query, env) {
     if (sub === "rmtut") await env.DB.prepare("DELETE FROM settings WHERE key = 'tutorial_url'").run();
     if (sub === "toggle") {
       const on = (await getSetting(env, "shortlink_enabled")) === "1";
-      if (on) await setSetting(env, "shortlink_enabled", "0");
-      else if (!(await getSetting(env, "shortlink_domain")) || !(await getSetting(env, "shortlink_key"))) note = "⚠️ Set Domain & API Key first.";
-      else await setSetting(env, "shortlink_enabled", "1");
+      if (on) {
+        await setSetting(env, "shortlink_enabled", "0");
+      } else {
+        const rawDom = await getSetting(env, "shortlink_domain");
+        const k = normalizeShortlinkKey(await getSetting(env, "shortlink_key"));
+        if (!rawDom || !k) {
+          note = "⚠️ Set Domain & API Key first.";
+        } else if (!isValidShortlinkDomain(rawDom)) {
+          note = "⚠️ Saved domain is invalid. Please set a valid domain first.";
+        } else if (/•/.test(k) || /[^\x21-\x7E]/.test(k)) {
+          note = "⚠️ Saved API key looks masked or contains invalid characters. Please set a valid unmasked API key first.";
+        } else {
+          await setSetting(env, "shortlink_enabled", "1");
+          const test = await shortenUrlDetailed(env, "https://t.me/telegram");
+          note = test.url
+            ? "✅ Shortlink turned ON & test worked!"
+            : `⚠️ Shortlink turned ON, but test failed (${esc(test.error || "Check domain & API key")}).`;
+        }
+      }
     }
     await clearState(env, userId);
     await showShortlinkMenu(env, chatId, messageId, note);
@@ -600,7 +630,11 @@ async function handleButton(query, env) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    const prevOrigin = APP_ORIGIN;
     setAppOrigin(url.origin);
+    if (prevOrigin !== url.origin && url.origin.startsWith("https://") && !url.hostname.includes("localhost")) {
+      try { await setSetting(env, "app_origin", url.origin); } catch (_) {}
+    }
 
     if (request.method === "GET" && url.pathname.replace(/\/+$/, "") === "/verify") {
       return new Response(VERIFY_HTML, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
