@@ -1,8 +1,8 @@
 // src/digest.js - Daily 7:00 PM IST Upload Digest for ForceSub Channels
-import { ensureExtraTables, shortenUrl } from "./core.js";
+import { ensureExtraTables, shortlinkReady, shortenUrlDetailed, alertOwner } from "./core.js";
 import { resolveTargetChannels } from "./testmode.js";
 
-const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
 const QUALITY_ORDER = ["360p", "480p", "720p", "1080p", "1440p", "2160p 4K", "HD"];
 function sortQualities(a, b) {
@@ -58,10 +58,18 @@ export async function sendDailyDigest(env, { tg, getChannels, getSetting, setSet
     "",
   ];
 
-  // 5. Build each Movie/Series entry with LinkMorph shortened URLs (and safe 'db' fallback)
+  const tutorialUrl = await getSetting(env, "tutorial_url");
+  const footerLines = [`🔔 <i>Stay joined for daily 7:00 PM upload updates!</i>`];
+  if (tutorialUrl) {
+    footerLines.push(`<blockquote>🎬 <a href="${esc(tutorialUrl)}"><b>How to Download (Tutorial) ↗</b></a></blockquote>`);
+  }
+  const footerText = footerLines.join("\n");
+
+  // 5. Build each Movie/Series entry with shortened URLs (and safe 'db' fallback when shortener is active)
+  const shortOn = await shortlinkReady(env);
   let count = 0;
+  let currentLen = lines.join("\n").length;
   for (const b of batches) {
-    count++;
     const isSeries = String(b.group_key || "").replace(/^test_/, "").startsWith("series:");
     const icon = isSeries ? "📺" : "🎬";
 
@@ -83,31 +91,41 @@ export async function sendDailyDigest(env, { tg, getChannels, getSetting, setSet
     const qualTag = quals.length ? ` (${quals.join(" | ")})` : "";
     const langLine = langs.length ? `\n🔊 <i>${esc(langs.join(" + "))}</i>` : "";
 
-    // Shorten the verified link with LinkMorph; if shortening fails, fall back to 'db' (forces in-bot verification)
-    const targetUrl = makeDeepLink
-      ? await makeDeepLink(env, `b${b.batch_id}`)
-      : `https://t.me/${username}?start=b${b.batch_id}`;
-    const fallbackUrl = makeDeepLink
-      ? await makeDeepLink(env, `db${b.batch_id}`)
-      : `https://t.me/${username}?start=db${b.batch_id}`;
-
-    const shortUrl = await shortenUrl(env, targetUrl);
-    const botUrl = shortUrl || fallbackUrl;
+    const targetUrl = (makeDeepLink && (await makeDeepLink(env, `b${b.batch_id}`)))
+      || `https://t.me/${username}?start=b${b.batch_id}`;
+    let botUrl = targetUrl;
+    if (shortOn) {
+      const res = await shortenUrlDetailed(env, targetUrl);
+      if (res.url) {
+        botUrl = res.url;
+      } else {
+        await alertOwner(env, "shortlink_digest", `Daily digest shortlink failed: ${res.error || "unknown error"}`);
+        botUrl = (makeDeepLink && (await makeDeepLink(env, `db${b.batch_id}`)))
+          || `https://t.me/${username}?start=db${b.batch_id}`;
+      }
+    }
 
     const btnLabel = isSeries && items.length > 1
       ? `📥 All ${items.length} Episodes ↗`
       : `📥 Get File ↗`;
 
-    lines.push(`<b>${count}. ${icon} ${esc(cleanTitle)}</b><i>${esc(qualTag)}</i>${langLine}`);
-    lines.push(`<blockquote>👉 <a href="${botUrl}"><b>${btnLabel}</b></a></blockquote>\n`);
+    const entryLines = [
+      `<b>${count + 1}. ${icon} ${esc(cleanTitle)}</b><i>${esc(qualTag)}</i>${langLine}`,
+      `<blockquote>👉 <a href="${esc(botUrl)}"><b>${btnLabel}</b></a></blockquote>\n`,
+    ];
+    const entryLen = entryLines.join("\n").length + 1;
+    if (count > 0 && currentLen + entryLen + footerText.length + 50 > 4096) {
+      lines.push(`<i>...and ${batches.length - count} more upload(s)!</i>\n`);
+      break;
+    }
+
+    count++;
+    lines.push(...entryLines);
+    currentLen += entryLen;
   }
 
   // 6. Bottom "How to Download" Blockquote Pill
-  const tutorialUrl = await getSetting(env, "tutorial_url");
-  lines.push(`🔔 <i>Stay joined for daily 7:00 PM upload updates!</i>`);
-  if (tutorialUrl) {
-    lines.push(`<blockquote>🎬 <a href="${tutorialUrl}"><b>How to Download (Tutorial) ↗</b></a></blockquote>`);
-  }
+  lines.push(footerText);
 
   const text = lines.join("\n");
   const cover = await getSetting(env, "cover_lecture");
@@ -134,6 +152,10 @@ export async function sendDailyDigest(env, { tg, getChannels, getSetting, setSet
       });
     }
     if (res && res.ok) sentCount++;
+  }
+
+  if (sentCount === 0) {
+    return { ok: false, reason: "Could not post digest to target channel(s). Make sure I am an admin with Post Messages permission." };
   }
 
   return { ok: true, sentCount, totalUploads: count };
